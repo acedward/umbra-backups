@@ -1,0 +1,138 @@
+# umbra-backups
+
+Back up UmbraDB databases with `umbradb backup`, compress each backup with zstd, and upload it with its
+checksum to a Google Cloud Storage bucket.
+
+- One run handles every network listed in the settings file; a network that fails does not stop the others.
+- The object's name carries the network, the height, the UmbraDB version and the build's commit.
+- The run takes the lowest CPU and disk priority, so an API and a sync on the same machine keep working.
+- No secret is stored in the settings file or in the script.
+
+## Example
+
+```bash
+cp backup.conf.example backup.conf     # then fill it in
+./backup-to-gcs.sh                     # every network of NETWORKS
+./backup-to-gcs.sh preprod             # one network
+./backup-to-gcs.sh --no-upload preview # back up and compress only; the file stays in WORK_DIR
+```
+
+A run prints one line per step:
+
+```
+2026-12-08T21:33:26Z mainnet: backup starts (206 GB free)
+2026-12-08T21:34:53Z mainnet: height 3800091, umbradb 0.10.0 (96998ed9), plain 22219861333 bytes
+2026-12-08T21:35:04Z mainnet: compressed to 3666537638 bytes, sha256 63bfcc10…
+2026-12-08T21:52:35Z mainnet: uploaded gs://my-bucket/mainnet/mainnet-3800091-v0.10.0-96998ed9.backup.zst (3666537638 bytes, size checked)
+```
+
+Exit status: `0` all done, `1` at least one network failed, `2` wrong usage or settings.
+
+## What a run does
+
+For each network:
+
+1. Runs `umbradb backup --out <WORK_DIR>/<network>.backup --config <its configuration>`. The server may keep
+   running; the backup is one snapshot at a committed height.
+2. Reads the height and the UmbraDB version from the backup's first line (its manifest).
+3. Skips the rest if an object of that name is already in the bucket.
+4. Compresses with zstd and removes the plain file.
+5. Writes `<name>.sha256`.
+6. Uploads both files, checks the uploaded size, and removes the local copies.
+
+## Object names
+
+```
+gs://<BUCKET>/[<PREFIX>/]<network>/<network>-<height>-v<version>-<commit>.backup.zst
+gs://<BUCKET>/[<PREFIX>/]<network>/<network>-<height>-v<version>-<commit>.backup.zst.sha256
+```
+
+- `<version>` is the one the backup's manifest records.
+- `<commit>` is the git commit of the build folder, or `UMBRADB_COMMIT`; it is left out when neither is known.
+- The object's metadata holds `network`, `height`, `umbradb-version`, `umbradb-commit` and `sha256`.
+
+## Requirements
+
+- `bash` (3.2 or later), `node`, `zstd`, `sha256sum` or `shasum`.
+- A built UmbraDB (`dist/cli/main.js`) and the PostgreSQL 18 `pg_dump`.
+- `gcloud`, unless every run uses `--no-upload`.
+- Free space in `WORK_DIR` for the plain backup, 6 to 8 times the compressed size.
+
+## Settings
+
+`backup.conf` is a shell file read by both scripts. `backup.conf.example` lists every setting.
+
+| Setting | Meaning |
+|---|---|
+| `BUCKET`, `PREFIX` | The bucket, and an optional folder inside it. |
+| `GCS_IMPERSONATE`, `GCS_KEY_FILE` | How `gcloud` signs in; see below. |
+| `GCLOUD` | The `gcloud` command, when it is not on `PATH`. |
+| `UMBRADB_BUILD`, `UMBRADB_COMMIT` | The build folder, and its commit when the folder is not a git checkout. |
+| `UMBRADB_PG_DUMP` | The PostgreSQL 18 `pg_dump`, when it is not the first on `PATH`. |
+| `PGPASSWORD_FILE` | A file holding the database password, for configurations that read `PGPASSWORD`. |
+| `WORK_DIR`, `MIN_FREE_GB` | Where files are written, and the free space a network needs to start. |
+| `ZSTD_LEVEL`, `ZSTD_THREADS` | Compression level (3) and threads (1; 0 means one per core). |
+| `NICE_LEVEL`, `IO_IDLE` | CPU priority (19, the lowest) and the idle disk class (1, on). |
+| `NETWORKS`, `CONFIG_<network>` | The networks, and the configuration file of each. |
+| `SIGN_AS`, `SIGN_REGION` | For `sign-urls.sh`: the signing service account and the bucket's region. |
+
+Anything a configuration file reads from the environment can be exported in `backup.conf`, with secrets taken
+from files: `export MY_NODE_URL="$(cat /etc/umbradb/node.url)"`.
+
+## Load on the machine
+
+The script lowers its own priority at the start, and every process it starts inherits it:
+
+- **CPU:** `NICE_LEVEL=19`. Backup processes get CPU only when nothing at normal priority wants it.
+- **Disk:** `IO_IDLE=1` sets the idle class with `ionice` where it exists (Linux). It takes effect only with a
+  disk scheduler that honours classes, such as BFQ.
+- **Compression:** `ZSTD_THREADS=1`, one core at most.
+
+One part is outside the script's reach: the database's side of the dump is one PostgreSQL backend at normal
+priority. It uses at most one core while `pg_dump` runs.
+
+A hard limit on top of the priorities belongs to whatever starts the script. With systemd:
+
+```ini
+[Service]
+Type=oneshot
+ExecStart=/opt/umbra-backups/backup-to-gcs.sh
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=50%
+```
+
+## Signing in to Google Cloud
+
+Leave `GCS_IMPERSONATE` and `GCS_KEY_FILE` empty to use `gcloud`'s own credentials: a login, or the service
+account attached to a Google Cloud VM. On a VM that needs no key and no login.
+
+- `GCS_IMPERSONATE`: the login acts as this service account. The login needs the role Service Account Token
+  Creator on it.
+- `GCS_KEY_FILE`: a service account key file, where keys are allowed.
+
+The account that uploads needs `roles/storage.objectCreator` and `roles/storage.objectViewer` on the bucket.
+With those two it can add and read backups, and cannot delete or replace one.
+
+## Signed download links
+
+`sign-urls.sh` prints a link for every file in the bucket, or for the networks named. Anyone holding a link can
+download that file, with no Google account, until it expires (seven days at most).
+
+```bash
+./sign-urls.sh                    # every file
+./sign-urls.sh --duration 1d preprod
+```
+
+It signs as `SIGN_AS` through `gcloud`'s login. That needs the IAM Credentials API enabled in the project, and
+the role Service Account Token Creator on the service account for both the login and the service account
+itself.
+
+## Restoring
+
+```bash
+zstd -d preprod-3762639-v0.10.0-96998ed9.backup.zst
+umbradb restore preprod-3762639-v0.10.0-96998ed9.backup --config preprod.config.ts
+```
+
+The target database must be empty, and the build must have every module the backup's history names.

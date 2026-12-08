@@ -1,0 +1,54 @@
+# Settings of backup-to-gcs.sh: copy to backup.conf and fill in. A shell file; no secret belongs in it.
+
+# The bucket, and an optional folder inside it.
+BUCKET=my-bucket
+PREFIX=
+
+# How gcloud signs in. Leave both empty to use gcloud's own credentials: a login, or the service account
+# attached to a Google Cloud VM (no key file needed there).
+# - GCS_IMPERSONATE: gcloud's own credentials act as this service account; the login needs the role
+#   "Service Account Token Creator" on it.
+# - GCS_KEY_FILE: a service account's key file, where the organisation allows keys.
+GCS_IMPERSONATE=
+GCS_KEY_FILE=
+
+# The gcloud command, when it is not on PATH (cron, systemd).
+GCLOUD=gcloud
+
+# The UmbraDB build: the folder that holds dist/cli/main.js. Its git commit goes into the object name;
+# set UMBRADB_COMMIT when the folder is not a git checkout.
+UMBRADB_BUILD=/opt/umbradb
+#UMBRADB_COMMIT=
+
+# The PostgreSQL 18 pg_dump, when it is not the first one on PATH.
+#UMBRADB_PG_DUMP=/usr/lib/postgresql/18/bin/pg_dump
+
+# The database password, when the configurations read it from PGPASSWORD: a file that holds only it.
+#PGPASSWORD_FILE=/etc/umbradb/pg-password
+
+# Where the files are written before the upload. A backup is first a plain file about 8 times the
+# compressed size; a network is skipped when fewer than MIN_FREE_GB are free here.
+WORK_DIR=/var/tmp/umbradb-backup
+MIN_FREE_GB=60
+ZSTD_LEVEL=3
+
+# How much of the machine a run may take. The defaults leave it to everything else:
+# - NICE_LEVEL: CPU priority of the script and all it starts, 0 (normal) to 19 (lowest, the default).
+# - IO_IDLE: 1 (default) puts them in the idle disk class where ionice exists (Linux); 0 leaves it.
+# - ZSTD_THREADS: compression threads; 1 by default, 0 for one per core.
+NICE_LEVEL=19
+IO_IDLE=1
+ZSTD_THREADS=1
+
+# The networks, and for each the configuration file `umbradb backup --config` gets.
+NETWORKS="preview preprod mainnet"
+CONFIG_preview=/etc/umbradb/preview.config.ts
+CONFIG_preprod=/etc/umbradb/preprod.config.ts
+CONFIG_mainnet=/etc/umbradb/mainnet.config.ts
+
+# Anything else the configurations read from the environment: export it here, taking secrets from files.
+#export MY_NODE_URL="$(cat /etc/umbradb/node.url)"
+
+# sign-urls.sh only: the service account that signs download links, and the bucket's region.
+#SIGN_AS=my-account@my-project.iam.gserviceaccount.com
+#SIGN_REGION=us-central1
