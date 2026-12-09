@@ -13,6 +13,14 @@
 # The version is the one the backup's own manifest records; the commit is the build folder's git commit
 # (or UMBRADB_COMMIT). Both are also written as object metadata, with the height and the sha256.
 #
+# Each backup runs with UMBRADB_NETWORK=<network> in its environment, for a configuration file that serves
+# several networks and reads the network from there.
+#
+# KEEP_REMOTE=N keeps the N newest backups of a network in the bucket: once a backup is uploaded and checked,
+# the older ones are deleted with their .sha256. The default, 0, deletes nothing.
+#
+# With PAGE_DIR set, a run that uploads ends by running publish-page.sh, which writes the download page.
+#
 # A network whose backup fails does not stop the others. Exit status: 0 all done, 1 at least one failed,
 # 2 wrong usage or settings.
 #
@@ -36,7 +44,7 @@ while [ $# -gt 0 ]; do
     --config) [ $# -ge 2 ] || { echo "--config needs a file" >&2; exit 2; }; CONF="$2"; shift 2 ;;
     --no-upload) UPLOAD=0; shift ;;
     --keep-local) KEEP_LOCAL=1; shift ;;
-    -h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) echo "unknown option: $1" >&2; exit 2 ;;
     *) ARG_NETWORKS="$ARG_NETWORKS $1"; shift ;;
   esac
@@ -58,6 +66,8 @@ NICE_LEVEL="${NICE_LEVEL:-19}"
 IO_IDLE="${IO_IDLE:-1}"
 MIN_FREE_GB="${MIN_FREE_GB:-0}"
 PREFIX="${PREFIX:-}"
+KEEP_REMOTE="${KEEP_REMOTE:-0}"
+case "$KEEP_REMOTE" in *[!0-9]*|"") die "KEEP_REMOTE is a number of backups to keep (0 keeps all), not: $KEEP_REMOTE" ;; esac
 NETWORK_LIST="${ARG_NETWORKS:-${NETWORKS:-}}"
 [ -n "$(echo "$NETWORK_LIST" | tr -d ' ')" ] || die "no network given, and NETWORKS is empty in $CONF"
 
@@ -81,6 +91,9 @@ if [ "$UPLOAD" = 1 ]; then
   # One object per upload: composite uploads delete their parts, which a create-only account may not do.
   export CLOUDSDK_STORAGE_PARALLEL_COMPOSITE_UPLOAD_ENABLED=False
   export CLOUDSDK_CORE_DISABLE_PROMPTS=1
+  # Before any backup is made: a sign-in or permission problem ends the run here, not after the dumps. It also
+  # makes the later "is this object there?" answers mean what they say.
+  "$GCLOUD" storage ls "gs://$BUCKET/" >/dev/null || die "cannot list gs://$BUCKET with these credentials (above)"
 fi
 
 if [ -n "${UMBRADB_PG_DUMP:-}" ]; then export UMBRADB_PG_DUMP; fi
@@ -91,6 +104,7 @@ fi
 if [ -n "${PGPASSWORD:-}" ]; then export PGPASSWORD; fi
 
 COMMIT="${UMBRADB_COMMIT:-$(git -C "$UMBRADB_BUILD" rev-parse --short=8 HEAD 2>/dev/null || true)}"
+case "$COMMIT" in *[!0-9A-Za-z._-]*) die "the commit goes into the object name and may hold only letters, digits, . _ and -: $COMMIT" ;; esac
 
 sha256_of() {
   if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi
@@ -122,6 +136,27 @@ LOCK="$WORK_DIR/.lock"
 mkdir "$LOCK" 2>/dev/null || die "another run holds $LOCK (remove it if no run is in progress)"
 trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
 
+# prune_remote <network> <its folder gs://…/network> <name of this run's backup>: with KEEP_REMOTE=N, deletes
+# every backup of the network in the bucket but the N newest (by height; this run's always among them), and the
+# .sha256 of each deleted one. Called only once this run's backup is in the bucket and checked.
+prune_remote() {
+  local net="$1" folder="$2" current="$3" list="$WORK_DIR/.$1.remote" keep url name
+  [ "$KEEP_REMOTE" -gt 0 ] || return 0
+  "$GCLOUD" storage ls "$folder/" > "$list"
+  keep="$current
+$(sed -n "s|.*/\\($net-\\([0-9][0-9]*\\)-v[^/]*\\.backup\\.zst\\)\$|\\2 \\1|p" "$list" | sort -rn \
+    | awk -v current="$current" -v more="$((KEEP_REMOTE - 1))" '$2 != current && ++n <= more { print $2 }')"
+  while read -r url; do
+    name="${url##*/}"
+    case "$name" in "$net"-[0-9]*-v*.backup.zst|"$net"-[0-9]*-v*.backup.zst.sha256) ;; *) continue ;; esac
+    if printf '%s\n' "$keep" | grep -qxF "${name%.sha256}"; then continue; fi
+    "$GCLOUD" storage rm "$url" </dev/null >/dev/null \
+      || { echo "$net: this run's backup is in the bucket, but $url could not be removed" >&2; return 1; }
+    log "$net: removed $url (KEEP_REMOTE=$KEEP_REMOTE)"
+  done < "$list"
+  rm -f "$list"
+}
+
 backup_one() {
   net="$1"
   case "$net" in *[!a-z0-9-]*|"") echo "bad network name: $net" >&2; return 2 ;; esac
@@ -138,7 +173,7 @@ backup_one() {
   plain="$WORK_DIR/$net.backup"
   packed=""; sum=""
   cleanup() {
-    rm -f "$plain"
+    rm -f "$plain" "$WORK_DIR/.$net.remote"
     if [ "$KEEP_LOCAL" = 0 ] && [ "$UPLOAD" = 1 ]; then rm -f "$packed" "$sum"; fi
   }
   trap cleanup EXIT
@@ -146,16 +181,19 @@ backup_one() {
 
   log "$net: backup starts ($free GB free)"
   # From the configuration's folder: its history file path is relative to it.
-  ( cd "$(dirname "$config")" && node "$CLI" backup --out "$plain" --config "$config" )
+  ( cd "$(dirname "$config")" && UMBRADB_NETWORK="$net" node "$CLI" backup --out "$plain" --config "$config" )
   height="$(manifest_field "$plain" height)" || { echo "$net: no height in the backup's manifest" >&2; return 1; }
   version="$(manifest_field "$plain" umbradb)" || { echo "$net: no umbradb version in the backup's manifest" >&2; return 1; }
   name="$net-$height-v$version${COMMIT:+-$COMMIT}.backup.zst"
-  object="gs://${BUCKET:-}/${PREFIX:+$PREFIX/}$net/$name"
+  folder="gs://${BUCKET:-}/${PREFIX:+$PREFIX/}$net"
+  object="$folder/$name"
   packed="$WORK_DIR/$name"; sum="$packed.sha256"
   log "$net: height $height, umbradb $version${COMMIT:+ ($COMMIT)}, plain $(size_of "$plain") bytes"
 
+  # The run's first step listed the bucket with these credentials, so a failure here means "not there".
   if [ "$UPLOAD" = 1 ] && "$GCLOUD" storage ls "$object" >/dev/null 2>&1; then
     log "$net: $object exists already (same height and build); nothing uploaded"
+    prune_remote "$net" "$folder" "$name"
     return 0
   fi
 
@@ -176,7 +214,12 @@ backup_one() {
   if [ "$remote" != "$bytes" ]; then
     echo "$net: $object holds $remote bytes, the local file $bytes" >&2; return 1
   fi
-  log "$net: uploaded $object ($bytes bytes, size checked)"
+  # --no-clobber leaves a .sha256 that was already there: it must be this file's.
+  if [ "$("$GCLOUD" storage cat "$object.sha256")" != "$hash  $name" ]; then
+    echo "$net: $object.sha256 does not hold this file's checksum ($hash)" >&2; return 1
+  fi
+  log "$net: uploaded $object ($bytes bytes, size and .sha256 checked)"
+  prune_remote "$net" "$folder" "$name"
 }
 
 FAILED=""
@@ -187,6 +230,11 @@ for net in $NETWORK_LIST; do
   set -e
   if [ "$rc" != 0 ]; then FAILED="$FAILED $net"; log "$net: FAILED (status $rc)"; fi
 done
+
+# The download page lists what is in the bucket now, also after a run in which a network failed.
+if [ "$UPLOAD" = 1 ] && [ -n "${PAGE_DIR:-}" ]; then
+  "$HERE/publish-page.sh" --config "$CONF" || { FAILED="$FAILED page"; log "page: FAILED"; }
+fi
 
 if [ -n "$FAILED" ]; then log "failed:$FAILED"; exit 1; fi
 log "done: $(echo $NETWORK_LIST)"

@@ -1,0 +1,20 @@
+# An example for nginx: serves the folder publish-page.sh writes (PAGE_DIR). Only the page and snapshots.json
+# come from this server; the backups are downloaded from Google through the signed links.
+# Add TLS with your usual tool, for example: certbot --nginx -d snapshots.example.com
+server {
+    listen 80;
+    listen [::]:80;
+    server_name snapshots.example.com;
+
+    root /var/www/umbra-snapshots;
+    index index.html;
+
+    # The links expire: a browser or a proxy must not show an old copy of the page.
+    add_header Cache-Control "no-store" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "no-referrer" always;
+
+    location / {
+        try_files $uri $uri/ =404;
+    }
+}

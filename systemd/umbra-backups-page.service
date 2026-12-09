@@ -1,0 +1,18 @@
+# An example: renews the download page's links. backup-to-gcs.sh also writes the page after its uploads.
+[Unit]
+Description=UmbraDB snapshots download page
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=umbradb
+Group=umbradb
+Environment=PATH=/opt/node/bin:/usr/local/bin:/usr/bin:/bin
+StateDirectory=umbra-backups
+Environment=CLOUDSDK_CONFIG=/var/lib/umbra-backups/gcloud
+ExecStart=/opt/umbra-backups/publish-page.sh --config /etc/umbra-backups/backup.conf
+Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full

@@ -6,6 +6,8 @@ checksum to a Google Cloud Storage bucket.
 - One run handles every network listed in the settings file; a network that fails does not stop the others.
 - The object's name carries the network, the height, the UmbraDB version and the build's commit.
 - The run takes the lowest CPU and disk priority, so an API and a sync on the same machine keep working.
+- Optionally keeps only the newest backups of each network in the bucket (`KEEP_REMOTE`).
+- Optionally writes a download page with signed links to the newest backup of each network (`publish-page.sh`).
 - No secret is stored in the settings file or in the script.
 
 ## Example
@@ -32,13 +34,21 @@ Exit status: `0` all done, `1` at least one network failed, `2` wrong usage or s
 
 For each network:
 
-1. Runs `umbradb backup --out <WORK_DIR>/<network>.backup --config <its configuration>`. The server may keep
-   running; the backup is one snapshot at a committed height.
+1. Runs `umbradb backup --out <WORK_DIR>/<network>.backup --config <its configuration>`, with
+   `UMBRADB_NETWORK=<network>` in its environment. The server may keep running; the backup is one snapshot at a
+   committed height.
 2. Reads the height and the UmbraDB version from the backup's first line (its manifest).
 3. Skips the rest if an object of that name is already in the bucket.
 4. Compresses with zstd and removes the plain file.
 5. Writes `<name>.sha256`.
-6. Uploads both files, checks the uploaded size, and removes the local copies.
+6. Uploads both files, checks the uploaded size and the uploaded `.sha256`, and removes the local copies.
+7. With `KEEP_REMOTE=N`, deletes the network's backups in the bucket other than the N newest, with their
+   `.sha256` files. Only after step 6 succeeded, and never this run's backup.
+
+Before the first network, the run lists the bucket once. A sign-in or permission problem ends it there, with
+status `2`, before any backup is made.
+
+After the last network, a run that uploads writes the download page when `PAGE_DIR` is set.
 
 ## Object names
 
@@ -66,6 +76,7 @@ gs://<BUCKET>/[<PREFIX>/]<network>/<network>-<height>-v<version>-<commit>.backup
 |---|---|
 | `BUCKET`, `PREFIX` | The bucket, and an optional folder inside it. |
 | `GCS_IMPERSONATE`, `GCS_KEY_FILE` | How `gcloud` signs in; see below. |
+| `KEEP_REMOTE` | How many backups of each network stay in the bucket (0, the default, keeps all). |
 | `GCLOUD` | The `gcloud` command, when it is not on `PATH`. |
 | `UMBRADB_BUILD`, `UMBRADB_COMMIT` | The build folder, and its commit when the folder is not a git checkout. |
 | `UMBRADB_PG_DUMP` | The PostgreSQL 18 `pg_dump`, when it is not the first on `PATH`. |
@@ -74,7 +85,9 @@ gs://<BUCKET>/[<PREFIX>/]<network>/<network>-<height>-v<version>-<commit>.backup
 | `ZSTD_LEVEL`, `ZSTD_THREADS` | Compression level (3) and threads (1; 0 means one per core). |
 | `NICE_LEVEL`, `IO_IDLE` | CPU priority (19, the lowest) and the idle disk class (1, on). |
 | `NETWORKS`, `CONFIG_<network>` | The networks, and the configuration file of each. |
-| `SIGN_AS`, `SIGN_REGION` | For `sign-urls.sh`: the signing service account and the bucket's region. |
+| `SIGN_REGION` | The bucket's region, which is part of a signed link. |
+| `SIGN_KEY_FILE`, `SIGN_AS` | What signs links when it is not `GCS_KEY_FILE`; see Signed download links. |
+| `PAGE_DIR`, `LINK_DURATION`, `PAGE_TITLE`, `PAGE_NOTE` | The download page: its folder, how long its links work (24h), its title and a line of text. |
 
 Anything a configuration file reads from the environment can be exported in `backup.conf`, with secrets taken
 from files: `export MY_NODE_URL="$(cat /etc/umbradb/node.url)"`.
@@ -91,15 +104,14 @@ The script lowers its own priority at the start, and every process it starts inh
 One part is outside the script's reach: the database's side of the dump is one PostgreSQL backend at normal
 priority. It uses at most one core while `pg_dump` runs.
 
-A hard limit on top of the priorities belongs to whatever starts the script. With systemd:
+A hard limit on top of the priorities belongs to whatever starts the script. `systemd/` has an example service
+and a daily timer: one core at most, a ceiling on the disk's read and write rate (which works with any disk
+scheduler), and a memory limit that keeps the backup's file writes out of the database's page cache.
 
-```ini
-[Service]
-Type=oneshot
-ExecStart=/opt/umbra-backups/backup-to-gcs.sh
-Nice=19
-IOSchedulingClass=idle
-CPUQuota=50%
+```bash
+sudo cp systemd/umbra-backups.service systemd/umbra-backups.timer /etc/systemd/system/   # then adjust them
+sudo systemctl daemon-reload
+sudo systemctl enable --now umbra-backups.timer
 ```
 
 ## Signing in to Google Cloud
@@ -114,19 +126,68 @@ account attached to a Google Cloud VM. On a VM that needs no key and no login.
 The account that uploads needs `roles/storage.objectCreator` and `roles/storage.objectViewer` on the bucket.
 With those two it can add and read backups, and cannot delete or replace one.
 
+With `KEEP_REMOTE` above 0 it deletes older backups, so it needs `roles/storage.objectUser` instead. A deleted
+backup can still be brought back for as long as the bucket's soft delete keeps it (seven days by default).
+
+A key file for a service account, where keys are allowed:
+
+```bash
+gcloud iam service-accounts keys create key.json --iam-account=my-account@my-project.iam.gserviceaccount.com
+```
+
+Keep it readable only by the user that runs the scripts, and name it in `GCS_KEY_FILE`.
+
 ## Signed download links
 
 `sign-urls.sh` prints a link for every file in the bucket, or for the networks named. Anyone holding a link can
-download that file, with no Google account, until it expires (seven days at most).
+download that file, with no Google account, until it expires.
 
 ```bash
 ./sign-urls.sh                    # every file
 ./sign-urls.sh --duration 1d preprod
 ```
 
-It signs as `SIGN_AS` through `gcloud`'s login. That needs the IAM Credentials API enabled in the project, and
-the role Service Account Token Creator on the service account for both the login and the service account
-itself.
+What signs decides how long a link may last:
+
+- **A key file** (`SIGN_KEY_FILE`, or `GCS_KEY_FILE` when `SIGN_AS` is not set): signed on this machine, for up
+  to seven days.
+- **`SIGN_AS` through `gcloud`'s login**: for up to twelve hours. That needs the IAM Credentials API enabled in
+  the project, and the role Service Account Token Creator on the service account for both the login and the
+  service account itself.
+
+Set `SIGN_REGION` to the bucket's region. Without it the scripts read it from the bucket, which the object
+roles above do not allow.
+
+## Download page
+
+`publish-page.sh` writes `index.html` and `snapshots.json` into `PAGE_DIR`: the newest backup of every network
+in `NETWORKS`, with its height, UmbraDB version and commit, size, upload time, SHA-256 and a signed link.
+
+```bash
+./publish-page.sh                         # into PAGE_DIR, links for LINK_DURATION (24h)
+./publish-page.sh --out /tmp/page --duration 6h
+```
+
+- Any web server can serve the folder; `nginx/snapshots.conf.example` is an example. Only the page comes from
+  that server: the backups are downloaded from Google.
+- The links expire, so run it more often than `LINK_DURATION`. `systemd/umbra-backups-page.timer` runs it every
+  six hours; `backup-to-gcs.sh` also runs it after its uploads.
+- A link that lasts more than twelve hours needs a key file to sign with.
+- The page is replaced only when the listing and every signature worked. On a failure the page that is there
+  stays, and the page itself says so once its links have expired.
+- Anyone who can open the page can download the backups. Limit who reaches the page in the web server if that
+  is not wanted.
+
+`snapshots.json` is the same data for scripts:
+
+```bash
+curl -fsS https://snapshots.example.com/snapshots.json | jq -r .snapshots.preprod.url
+```
+
+## Tests
+
+`test/run.sh` runs the scripts against a folder that stands in for the bucket and a stand-in for the `umbradb`
+command. It needs `bash`, `node` and `zstd`, and touches nothing outside a temporary folder.
 
 ## Restoring
 
