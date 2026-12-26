@@ -38,17 +38,37 @@ For each network:
    `UMBRADB_NETWORK=<network>` in its environment. The server may keep running; the backup is one snapshot at a
    committed height.
 2. Reads the height and the UmbraDB version from the backup's first line (its manifest).
-3. Skips the rest if an object of that name is already in the bucket.
-4. Compresses with zstd and removes the plain file.
-5. Writes `<name>.sha256`.
-6. Uploads both files, checks the uploaded size and the uploaded `.sha256`, and removes the local copies.
-7. With `KEEP_REMOTE=N`, deletes the network's backups in the bucket other than the N newest, with their
-   `.sha256` files. Only after step 6 succeeded, and never this run's backup.
+3. Checks that the backup is complete (see [Complete backups only](#complete-backups-only)). If it is not, the
+   network fails here: nothing is uploaded, and the bucket keeps what it has.
+4. Skips the rest if an object of that name is already in the bucket.
+5. Compresses with zstd and removes the plain file.
+6. Writes `<name>.sha256`.
+7. Uploads both files, checks the uploaded size and the uploaded `.sha256`, and removes the local copies.
+8. With `KEEP_REMOTE=N`, deletes the network's backups in the bucket other than the N newest, with their
+   `.sha256` files. Only after step 7 succeeded, and never this run's backup.
 
 Before the first network, the run lists the bucket once. A sign-in or permission problem ends it there, with
 status `2`, before any backup is made.
 
 After the last network, a run that uploads writes the download page when `PAGE_DIR` is set.
+
+## Complete backups only
+
+A module that is added to a running database records data from that block on, and one that is taken out stops.
+Whoever restores such a backup cannot fill in the missing blocks without a new sync from block 0. So a backup is
+uploaded only when its manifest records, from block 0 to its height and with no gap, the core and every module of
+the build (`UMBRADB_BUILD`) that stores data. A run that refuses one names each module and its missing blocks:
+
+```
+check-complete: not complete at height 675021:
+check-complete:   core-contract-tx-states: not recorded
+```
+
+- `NOT_REQUIRED_MODULES` lists the modules that may be absent. The default is `confidential-holdings`, which stores
+  the server's own viewing sessions, not chain data.
+- After an update of UmbraDB that adds a module with data, the check fails until the database has been synced with it
+  from block 0, or the module is listed there.
+- `REQUIRE_COMPLETE=0` turns the check off.
 
 ## Object names
 
@@ -82,6 +102,7 @@ gs://<BUCKET>/[<PREFIX>/]<network>/<network>-<height>-v<version>-<commit>.backup
 | `UMBRADB_PG_DUMP` | The PostgreSQL 18 `pg_dump`, when it is not the first on `PATH`. |
 | `PGPASSWORD_FILE` | A file holding the database password, for configurations that read `PGPASSWORD`. |
 | `WORK_DIR`, `MIN_FREE_GB` | Where files are written, and the free space a network needs to start. |
+| `REQUIRE_COMPLETE`, `NOT_REQUIRED_MODULES` | The check for complete data (1, on), and the modules that may be absent (`confidential-holdings`). |
 | `ZSTD_LEVEL`, `ZSTD_THREADS` | Compression level (3) and threads (1; 0 means one per core). |
 | `NICE_LEVEL`, `IO_IDLE` | CPU priority (19, the lowest) and the idle disk class (1, on). |
 | `NETWORKS`, `CONFIG_<network>` | The networks, and the configuration file of each. |

@@ -47,6 +47,12 @@ NICE_LEVEL=19
 IO_IDLE=1
 ZSTD_THREADS=1
 
+# A backup is uploaded only when it holds the chain's complete data: every module of the build that stores data,
+# recorded from block 0 to the backup's height with no gap. 0 turns that check off. Modules that may be absent are
+# listed by id; the default is the one that stores the server's own sessions instead of chain data.
+#REQUIRE_COMPLETE=1
+#NOT_REQUIRED_MODULES="confidential-holdings"
+
 # The networks, and for each the configuration file `umbradb backup --config` gets. A backup runs with
 # UMBRADB_NETWORK=<network>, so one file that reads the network from there can serve them all.
 NETWORKS="preview preprod mainnet"

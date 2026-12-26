@@ -19,6 +19,11 @@
 # KEEP_REMOTE=N keeps the N newest backups of a network in the bucket: once a backup is uploaded and checked,
 # the older ones are deleted with their .sha256. The default, 0, deletes nothing.
 #
+# A backup must hold the chain's complete data: every module of the build that stores data, recorded from block 0
+# to the backup's height with no gap (check-complete.mjs). One that does not is removed and not uploaded, the
+# bucket keeps what it has, and the network counts as failed. REQUIRE_COMPLETE=0 turns the check off;
+# NOT_REQUIRED_MODULES names modules that may be absent.
+#
 # With PAGE_DIR set, a run that uploads ends by running publish-page.sh, which writes the download page.
 #
 # A network whose backup fails does not stop the others. Exit status: 0 all done, 1 at least one failed,
@@ -68,6 +73,10 @@ MIN_FREE_GB="${MIN_FREE_GB:-0}"
 PREFIX="${PREFIX:-}"
 KEEP_REMOTE="${KEEP_REMOTE:-0}"
 case "$KEEP_REMOTE" in *[!0-9]*|"") die "KEEP_REMOTE is a number of backups to keep (0 keeps all), not: $KEEP_REMOTE" ;; esac
+REQUIRE_COMPLETE="${REQUIRE_COMPLETE:-1}"
+case "$REQUIRE_COMPLETE" in 0|1) ;; *) die "REQUIRE_COMPLETE is 1 or 0, not: $REQUIRE_COMPLETE" ;; esac
+# confidential-holdings stores the viewing sessions of the server it runs on, not chain data.
+NOT_REQUIRED_MODULES="${NOT_REQUIRED_MODULES-confidential-holdings}"
 NETWORK_LIST="${ARG_NETWORKS:-${NETWORKS:-}}"
 [ -n "$(echo "$NETWORK_LIST" | tr -d ' ')" ] || die "no network given, and NETWORKS is empty in $CONF"
 
@@ -184,6 +193,12 @@ backup_one() {
   ( cd "$(dirname "$config")" && UMBRADB_NETWORK="$net" node "$CLI" backup --out "$plain" --config "$config" )
   height="$(manifest_field "$plain" height)" || { echo "$net: no height in the backup's manifest" >&2; return 1; }
   version="$(manifest_field "$plain" umbradb)" || { echo "$net: no umbradb version in the backup's manifest" >&2; return 1; }
+  if [ "$REQUIRE_COMPLETE" = 1 ]; then
+    # shellcheck disable=SC2086 # one argument per module id
+    complete="$(node "$HERE/check-complete.mjs" "$plain" "$UMBRADB_BUILD" $NOT_REQUIRED_MODULES)" \
+      || { echo "$net: the backup is not complete, or that could not be checked (above); nothing is kept or uploaded" >&2; return 1; }
+    log "$net: $complete"
+  fi
   name="$net-$height-v$version${COMMIT:+-$COMMIT}.backup.zst"
   folder="gs://${BUCKET:-}/${PREFIX:+$PREFIX/}$net"
   object="$folder/$name"
