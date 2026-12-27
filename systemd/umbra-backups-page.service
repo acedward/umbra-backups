@@ -1,4 +1,4 @@
-# An example: renews the download page's links. backup-to-gcs.sh also writes the page after its uploads.
+# An example: renews the download page's links. backup-to-gcs.sh also writes the page after each upload.
 [Unit]
 Description=UmbraDB snapshots download page
 After=network-online.target

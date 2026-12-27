@@ -1,21 +1,25 @@
-// render-page.js <folder> <generated, ISO time> <seconds the links work>
+// render-page.js <folder> <when the bucket was listed, in milliseconds> <seconds the links work>
 //
 // Run by publish-page.sh. Reads one line per network on stdin, tab-separated:
 //   <network> <file name> <height> <bytes> <uploaded, ISO time> <sha256> <link> <link of the .sha256>
 // or the network's name alone when the bucket has no backup of it. Writes index.html and snapshots.json into
-// the folder, each to a temporary name first, so a reader never sees half a file.
+// the folder, each to a temporary name first, so a reader never sees half a file. A page made from a later listing
+// is left as it is. Prints one line that says what it did.
 // The page's title is PAGE_TITLE; PAGE_NOTE, when set, is a line of text under it.
 "use strict";
 const fs = require("node:fs");
 const path = require("node:path");
 
-const [folder, generated, secondsText] = process.argv.slice(2);
+const [folder, revisionText, secondsText] = process.argv.slice(2);
+const revision = Number(revisionText);
 const seconds = Number(secondsText);
-if (!folder || Number.isNaN(Date.parse(generated)) || !Number.isInteger(seconds) || seconds <= 0) {
-  console.error("usage: render-page.js <folder> <generated ISO time> <seconds>");
+if (!folder || !Number.isInteger(revision) || revision <= 0 || !Number.isInteger(seconds) || seconds <= 0) {
+  console.error("usage: render-page.js <folder> <listed at, milliseconds> <seconds>");
   process.exit(2);
 }
-const expires = new Date(Date.parse(generated) + seconds * 1000).toISOString().replace(".000Z", "Z");
+const isoSeconds = (ms) => `${new Date(ms).toISOString().slice(0, 19)}Z`;
+const generated = isoSeconds(revision);
+const expires = isoSeconds(revision + seconds * 1000);
 const title = process.env.PAGE_TITLE || "UmbraDB snapshots";
 const note = process.env.PAGE_NOTE || "";
 
@@ -150,18 +154,59 @@ const html = `<!doctype html>
 `;
 
 const json = `${JSON.stringify(
-  { generated, linksExpire: expires, snapshots: Object.fromEntries(snapshots.map(({ network, ...rest }) => [network, rest])) },
+  { generated, revision, linksExpire: expires, snapshots: Object.fromEntries(snapshots.map(({ network, ...rest }) => [network, rest])) },
   null,
   2,
 )}\n`;
 
+// The revision of the page that is there; 0 when there is none, or when it lies in the future because the clock
+// was set back since.
+function publishedRevision() {
+  try {
+    const page = JSON.parse(fs.readFileSync(path.join(folder, "snapshots.json"), "utf8"));
+    const at = page.revision ?? Date.parse(page.generated);
+    return at <= Date.now() ? at : 0;
+  } catch {
+    return 0;
+  }
+}
+
+// One writer at a time, so that nothing is written between the comparison and the renames. A writer holds the lock
+// for a few milliseconds; one that is ten seconds old was left by a process that was killed.
+const lock = path.join(folder, ".writing");
+function takeLock() {
+  for (;;) {
+    try {
+      fs.mkdirSync(lock);
+      return;
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+    }
+    const since = fs.statSync(lock, { throwIfNoEntry: false })?.mtimeMs;
+    if (since !== undefined && Math.abs(Date.now() - since) > 10_000) fs.rmSync(lock, { recursive: true, force: true });
+    else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  }
+}
+
 fs.mkdirSync(folder, { recursive: true });
-for (const [name, text] of [
+const files = [
   ["snapshots.json", json],
   ["index.html", html],
-]) {
+].map(([name, text]) => {
   const target = path.join(folder, name);
   const temporary = `${target}.${process.pid}.tmp`;
   fs.writeFileSync(temporary, text, { mode: 0o644 });
-  fs.renameSync(temporary, target);
+  return { target, temporary };
+});
+takeLock();
+try {
+  if (publishedRevision() > revision) {
+    for (const { temporary } of files) fs.rmSync(temporary);
+    console.log(`nothing written: a page made from a later listing is there already (this one: ${generated})`);
+  } else {
+    for (const { target, temporary } of files) fs.renameSync(temporary, target);
+    console.log(`wrote ${files.map(({ target }) => target).join(" and ")} (links work for ${seconds} seconds from ${generated})`);
+  }
+} finally {
+  fs.rmSync(lock, { recursive: true, force: true });
 }
