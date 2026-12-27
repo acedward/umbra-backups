@@ -88,6 +88,38 @@ FAKE_HEIGHT=250 backup preview
 check "KEEP_REMOTE=1 after a lower height: only this run's backup stays" "$(objects)" \
   "$(name preprod 100) $(name preprod 100).sha256 preview/notes.txt $(name preview 250) $(name preview 250).sha256 "
 
+# A backup without the chain's complete data is refused, and the bucket keeps what it has.
+entry() { printf '{"id":"%s","start":"%s","stop":%s}' "$1" "$2" "${3:-null}"; }
+refused() { # refused <what> <history> <line the run prints>
+  before="$(objects)"
+  set +e; FAKE_HISTORY="$2" FAKE_HEIGHT=450 backup preview; rc=$?; set -e
+  check "$1: status" "$rc" 1
+  check "$1: the bucket is unchanged" "$(objects)" "$before"
+  check "$1: nothing is left in WORK_DIR" "$(ls -A "$T/work" | tr '\n' ' ')" ""
+  has "$1: the reason" "$T/out" "$3"
+}
+CORE="$(entry core 0),$(entry blocks-table 0)"
+refused "a module that never ran" "[$CORE]" "states-table: not recorded"
+refused "a module added later" "[$CORE,$(entry states-table 101)]" "states-table: no data for blocks 0 to 100"
+refused "a module taken out" "[$CORE,$(entry states-table 0 '"400"')]" "states-table: no data for blocks 401 to 450"
+refused "a module out for a while" "[$CORE,$(entry states-table 301),$(entry states-table 0 '"200"')]" "states-table: no data for blocks 201 to 300"
+refused "no core" "[$(entry blocks-table 0),$(entry states-table 0)]" "core: not recorded"
+FAKE_START=5 refused "a database that starts later" "[$CORE,$(entry states-table 0)]" "the database starts at block 5, not at 0"
+
+FAKE_HISTORY="[$CORE,$(entry states-table 0 '"200"'),$(entry states-table 201)]" FAKE_HEIGHT=250 backup preview
+check "a new version of a module from the next block on is no gap: status" $? 0
+has "a complete backup says so" "$T/out" "complete: 3 modules from block 0 to 250"
+
+conf 1 'NOT_REQUIRED_MODULES="confidential-holdings states-table"'
+FAKE_HISTORY="[$CORE]" FAKE_HEIGHT=250 backup preview; check "NOT_REQUIRED_MODULES: status" $? 0
+conf 1 'NOT_REQUIRED_MODULES=""'
+set +e; FAKE_HEIGHT=250 backup preview; rc=$?; set -e
+check "an empty NOT_REQUIRED_MODULES requires all: status" "$rc" 1
+has "an empty NOT_REQUIRED_MODULES requires all" "$T/out" "confidential-holdings: not recorded"
+conf 1 'REQUIRE_COMPLETE=0'
+FAKE_HISTORY="[]" FAKE_HEIGHT=250 backup preview; check "REQUIRE_COMPLETE=0: status" $? 0
+conf 1
+
 # No access to the bucket: the run ends before any backup is made.
 set +e; FAKE_GCS_DENY=1 FAKE_BACKUP_MARK="$T/mark" FAKE_HEIGHT=500 backup; rc=$?; set -e
 check "no access: status 2" "$rc" 2
