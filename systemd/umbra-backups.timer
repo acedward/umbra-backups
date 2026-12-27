@@ -1,0 +1,10 @@
+[Unit]
+Description=UmbraDB backups to Google Cloud Storage, every day
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 UTC
+# A run missed while the machine was off starts when it is back.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

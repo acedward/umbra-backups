@@ -8,17 +8,24 @@ PREFIX=
 # attached to a Google Cloud VM (no key file needed there).
 # - GCS_IMPERSONATE: gcloud's own credentials act as this service account; the login needs the role
 #   "Service Account Token Creator" on it.
-# - GCS_KEY_FILE: a service account's key file, where the organisation allows keys.
+# - GCS_KEY_FILE: a service account's key file, where the organisation allows keys. It also signs the
+#   download links, which is what lets them last longer than twelve hours.
 GCS_IMPERSONATE=
 GCS_KEY_FILE=
 
 # The gcloud command, when it is not on PATH (cron, systemd).
 GCLOUD=gcloud
 
+# How many backups of each network stay in the bucket. 0 keeps all of them. With 1, a network's older backups
+# are deleted once its new one is uploaded and checked; the uploading account then needs the right to delete
+# (roles/storage.objectUser).
+KEEP_REMOTE=0
+
 # The UmbraDB build: the folder that holds dist/cli/main.js. Its git commit goes into the object name;
 # set UMBRADB_COMMIT when the folder is not a git checkout.
 UMBRADB_BUILD=/opt/umbradb
 #UMBRADB_COMMIT=
+#UMBRADB_COMMIT="$(cut -d' ' -f1 /home/umbradb/DEPLOYED)"
 
 # The PostgreSQL 18 pg_dump, when it is not the first one on PATH.
 #UMBRADB_PG_DUMP=/usr/lib/postgresql/18/bin/pg_dump
@@ -40,7 +47,8 @@ NICE_LEVEL=19
 IO_IDLE=1
 ZSTD_THREADS=1
 
-# The networks, and for each the configuration file `umbradb backup --config` gets.
+# The networks, and for each the configuration file `umbradb backup --config` gets. A backup runs with
+# UMBRADB_NETWORK=<network>, so one file that reads the network from there can serve them all.
 NETWORKS="preview preprod mainnet"
 CONFIG_preview=/etc/umbradb/preview.config.ts
 CONFIG_preprod=/etc/umbradb/preprod.config.ts
@@ -49,6 +57,17 @@ CONFIG_mainnet=/etc/umbradb/mainnet.config.ts
 # Anything else the configurations read from the environment: export it here, taking secrets from files.
 #export MY_NODE_URL="$(cat /etc/umbradb/node.url)"
 
-# sign-urls.sh only: the service account that signs download links, and the bucket's region.
-#SIGN_AS=my-account@my-project.iam.gserviceaccount.com
+# Download links (sign-urls.sh, publish-page.sh). The bucket's region is part of a link: set it, since the
+# object roles cannot read it from the bucket.
 #SIGN_REGION=us-central1
+# Links are signed with GCS_KEY_FILE when it is set, or with another key file:
+#SIGN_KEY_FILE=/etc/umbra-backups/sign-key.json
+# With no key file, gcloud's login signs as this service account (twelve hours at most):
+#SIGN_AS=my-account@my-project.iam.gserviceaccount.com
+
+# The download page (publish-page.sh): the folder a web server serves, how long its links work, and its title.
+# Run publish-page.sh more often than LINK_DURATION, so the page never shows an expired link.
+#PAGE_DIR=/var/www/umbra-snapshots
+#LINK_DURATION=24h
+#PAGE_TITLE="UmbraDB snapshots"
+#PAGE_NOTE=

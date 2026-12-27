@@ -1,0 +1,10 @@
+[Unit]
+Description=Renew the UmbraDB snapshots download page
+
+[Timer]
+# Four times a day for 24-hour links: a link on the page always has 18 hours or more left.
+OnCalendar=*-*-* 00/6:30:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

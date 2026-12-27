@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# A stand-in for gcloud, for test/run.sh: gs://<bucket>/<path> is the file $FAKE_GCS/<bucket>/<path>.
+# Only the calls the scripts make. FAKE_GCS_DENY=1 makes every call fail, as a sign-in problem does.
+set -euo pipefail
+[ "${FAKE_GCS_DENY:-0}" = 0 ] || { echo "ERROR: (gcloud) fake: permission denied" >&2; exit 1; }
+[ "${1:-}" = storage ] || { echo "fake-gcloud: only 'storage' is known: $*" >&2; exit 64; }
+shift
+file_of() { case "$1" in gs://*) echo "$FAKE_GCS/${1#gs://}" ;; *) echo "$1" ;; esac; }
+none() { echo "ERROR: (gcloud.storage.$1) One or more URLs matched no objects." >&2; exit 1; }
+flags=""; args=()
+command="$1"; shift
+if [ "$command" = objects ] || [ "$command" = buckets ]; then command="$command $1"; shift; fi
+for a in "$@"; do case "$a" in -*) flags="$flags $a" ;; *) args+=("$a") ;; esac; done
+
+case "$command" in
+  ls)
+    found=0
+    for url in "${args[@]}"; do
+      root="$FAKE_GCS/${url#gs://}"
+      case "$flags" in
+        *" -r"*)
+          while read -r f; do
+            printf '%10s  2026-12-08T03:10:00Z  gs://%s\n' "$(wc -c < "$f" | tr -d ' ')" "${f#"$FAKE_GCS"/}"
+          done < <(find "${root%/}" -type f | sort)
+          echo "TOTAL: some objects"
+          found=1 ;;
+        *)
+          case "$url" in
+            *"**") while read -r f; do echo "gs://${f#"$FAKE_GCS"/}"; found=1; done < <(find "${root%\*\*}" -type f 2>/dev/null | sort) ;;
+            */)
+              # A bucket lists as empty; a folder with nothing in it does not exist.
+              case "${url#gs://}" in */?*) ;; *) found=1 ;; esac
+              while read -r f; do
+                if [ -d "$f" ]; then echo "gs://${f#"$FAKE_GCS"/}/"; else echo "gs://${f#"$FAKE_GCS"/}"; fi
+                found=1
+              done < <(find "${root%/}" -mindepth 1 -maxdepth 1 2>/dev/null | sort) ;;
+            *) if [ -f "$root" ]; then echo "$url"; found=1; fi ;;
+          esac ;;
+      esac
+    done
+    [ "$found" = 1 ] || none ls ;;
+  cp)
+    last=$((${#args[@]} - 1)); target="${args[$last]}"
+    i=0
+    while [ "$i" -lt "$last" ]; do
+      source="${args[$i]}"; i=$((i + 1))
+      case "$target" in */) to="$(file_of "$target")$(basename "$source")" ;; *) to="$(file_of "$target")" ;; esac
+      if [ -e "$to" ]; then echo "Skipping existing destination item (no-clobber): $target" >&2; continue; fi
+      mkdir -p "$(dirname "$to")"; cp "$source" "$to"
+    done ;;
+  rm) for url in "${args[@]}"; do f="$(file_of "$url")"; [ -f "$f" ] || none rm; rm "$f"; echo "$url" >> "$FAKE_GCS/.removed"; done ;;
+  cat) f="$(file_of "${args[0]}")"; [ -f "$f" ] || none cat; cat "$f" ;;
+  "objects describe") f="$(file_of "${args[0]}")"; [ -f "$f" ] || none objects.describe; wc -c < "$f" | tr -d ' ' ;;
+  "buckets describe") echo "US-CENTRAL1" ;;
+  sign-url)
+    case "$flags" in *--private-key-file=*|*--impersonate-service-account=*) ;; *) echo "fake: nothing to sign with" >&2; exit 1 ;; esac
+    [ "${FAKE_SIGN_FAIL:-0}" = 0 ] || { echo "ERROR: (gcloud.storage.sign-url) fake: cannot sign" >&2; exit 1; }
+    seconds="$(echo "$flags" | sed -n 's/.*--duration=\([0-9]*\)s.*/\1/p')"
+    for url in "${args[@]}"; do p="${url#gs://}"; echo "https://${p%%/*}.storage.googleapis.com/${p#*/}?x-goog-expires=$seconds&x-goog-signature=fake"; done ;;
+  *) echo "fake-gcloud: unknown call: storage $command $*" >&2; exit 64 ;;
+esac

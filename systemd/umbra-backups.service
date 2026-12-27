@@ -1,0 +1,35 @@
+# An example: copy to /etc/systemd/system/ and adjust the user, the paths and the limits.
+#   systemctl daemon-reload && systemctl enable --now umbra-backups.timer umbra-backups-page.timer
+[Unit]
+Description=UmbraDB backups to Google Cloud Storage
+Requires=postgresql.service
+After=postgresql.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# The user that runs UmbraDB: it reads the configuration and connects to the database as the server does.
+User=umbradb
+Group=umbradb
+Environment=PATH=/opt/node/bin:/usr/local/bin:/usr/bin:/bin
+# gcloud writes its own state here (/var/lib/umbra-backups); it needs no login when backup.conf has a key file.
+StateDirectory=umbra-backups
+Environment=CLOUDSDK_CONFIG=/var/lib/umbra-backups/gcloud
+ExecStart=/opt/umbra-backups/backup-to-gcs.sh --config /etc/umbra-backups/backup.conf
+TimeoutStartSec=8h
+
+# Hard limits on top of the script's low priority, so the servers on this machine keep it.
+Nice=19
+# One core at most.
+CPUQuota=100%
+CPUWeight=10
+# A ceiling on the disk the backup is written to, which here is PostgreSQL's disk too. This works with any disk
+# scheduler; the idle class (IO_IDLE) only with one that honours classes. Name the mount point of WORK_DIR.
+IOReadBandwidthMax=/mnt/data 40M
+IOWriteBandwidthMax=/mnt/data 40M
+# Keeps the backup's file writes from pushing the database out of the page cache.
+MemoryHigh=1G
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
