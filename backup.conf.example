@@ -21,6 +21,11 @@ GCLOUD=gcloud
 # (roles/storage.objectUser).
 KEEP_REMOTE=0
 
+# With a download page (PAGE_DIR) and KEEP_REMOTE above 0: 1 (the default) keeps the backup that was just replaced
+# until the network's next upload, for whoever is still downloading it. With KEEP_REMOTE=1 that is one more file for
+# each network. 0 deletes it as soon as the page links the new one.
+#KEEP_REPLACED=1
+
 # The UmbraDB build: the folder that holds dist/cli/main.js. Its git commit goes into the object name;
 # set UMBRADB_COMMIT when the folder is not a git checkout.
 UMBRADB_BUILD=/opt/umbradb

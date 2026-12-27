@@ -28,7 +28,7 @@ A run prints one line per step:
 2026-12-08T21:52:35Z mainnet: uploaded gs://my-bucket/mainnet/mainnet-3800091-v0.10.0-96998ed9.backup.zst (3666537638 bytes, size checked)
 ```
 
-Exit status: `0` all done, `1` at least one network failed, `2` wrong usage or settings.
+Exit status: `0` all done, `1` at least one network or the download page failed, `2` wrong usage or settings.
 
 ## What a run does
 
@@ -44,13 +44,15 @@ For each network:
 5. Compresses with zstd and removes the plain file.
 6. Writes `<name>.sha256`.
 7. Uploads both files, checks the uploaded size and the uploaded `.sha256`, and removes the local copies.
-8. With `KEEP_REMOTE=N`, deletes the network's backups in the bucket other than the N newest, with their
-   `.sha256` files. Only after step 7 succeeded, and never this run's backup.
+8. With `PAGE_DIR` set, writes the download page, which now links the new backup.
+9. With `KEEP_REMOTE=N`, deletes the network's backups in the bucket other than the N newest, with their
+   `.sha256` files. Only after steps 7 and 8 succeeded, and never this run's backup. With a page, the backup that
+   was just replaced stays too (see [Links during a run](#links-during-a-run)).
 
 Before the first network, the run lists the bucket once. A sign-in or permission problem ends it there, with
 status `2`, before any backup is made.
 
-After the last network, a run that uploads writes the download page when `PAGE_DIR` is set.
+A run in which no backup reached the bucket still writes the page once at its end, to renew the links.
 
 ## Complete backups only
 
@@ -97,6 +99,7 @@ gs://<BUCKET>/[<PREFIX>/]<network>/<network>-<height>-v<version>-<commit>.backup
 | `BUCKET`, `PREFIX` | The bucket, and an optional folder inside it. |
 | `GCS_IMPERSONATE`, `GCS_KEY_FILE` | How `gcloud` signs in; see below. |
 | `KEEP_REMOTE` | How many backups of each network stay in the bucket (0, the default, keeps all). |
+| `KEEP_REPLACED` | With a download page, keep the backup that was just replaced until the network's next upload (1, on). |
 | `GCLOUD` | The `gcloud` command, when it is not on `PATH`. |
 | `UMBRADB_BUILD`, `UMBRADB_COMMIT` | The build folder, and its commit when the folder is not a git checkout. |
 | `UMBRADB_PG_DUMP` | The PostgreSQL 18 `pg_dump`, when it is not the first on `PATH`. |
@@ -189,10 +192,11 @@ in `NETWORKS`, with its height, UmbraDB version and commit, size, upload time, S
 ./publish-page.sh --out /tmp/page --duration 6h
 ```
 
+- The newest backup of a network is the one uploaded last.
 - Any web server can serve the folder; `nginx/snapshots.conf.example` is an example. Only the page comes from
   that server: the backups are downloaded from Google.
 - The links expire, so run it more often than `LINK_DURATION`. `systemd/umbra-backups-page.timer` runs it every
-  six hours; `backup-to-gcs.sh` also runs it after its uploads.
+  six hours; `backup-to-gcs.sh` also runs it after each upload.
 - A link that lasts more than twelve hours needs a key file to sign with.
 - The page is replaced only when the listing and every signature worked. On a failure the page that is there
   stays, and the page itself says so once its links have expired.
@@ -204,6 +208,24 @@ in `NETWORKS`, with its height, UmbraDB version and commit, size, upload time, S
 ```bash
 curl -fsS https://snapshots.example.com/snapshots.json | jq -r .snapshots.preprod.url
 ```
+
+Its `revision` is the time, in milliseconds, at which the bucket was listed; a later page has a higher one.
+
+### Links during a run
+
+Every link on the page works at every moment of a run:
+
+- An older backup is deleted only once the page links the new one. If the page cannot be written, the network's older
+  backups stay, the run goes on with the next network, and it ends with status `1` and `failed: page`.
+- The backup that was just replaced stays until the network's next upload. Someone who read the page a moment
+  earlier, or is downloading that file, can finish.
+- **Storage:** with `KEEP_REMOTE=1` that is one more file for each network, so about twice the space. With 2 or more,
+  the replaced backup is normally among the N newest and takes no more space.
+- `KEEP_REPLACED=0` deletes it as soon as the page links the new one. A download of it that is running then may fail.
+- The timer and a run may write the page at the same time. Each file is replaced in one step, and a page made from an
+  earlier listing of the bucket never replaces one made from a later listing.
+
+A second run started by hand soon after the first one shortens the time a replaced backup stays.
 
 ## Tests
 

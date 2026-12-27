@@ -13,6 +13,7 @@ mkdir -p "$FAKE_GCS/bkt" "$T/configs"
 echo '{}' > "$T/key.json"
 touch "$T/configs/all.config.ts"
 
+# KEEP_REPLACED=0 unless a check says otherwise: older backups go as soon as the page links the new one.
 conf() { # conf <KEEP_REMOTE> [more lines]
   cat > "$T/backup.conf" <<CONF
 BUCKET=bkt
@@ -24,6 +25,7 @@ WORK_DIR="$T/work"
 NICE_LEVEL=0
 IO_IDLE=0
 KEEP_REMOTE=$1
+KEEP_REPLACED=0
 NETWORKS="preview preprod"
 CONFIG_preview="$T/configs/all.config.ts"
 CONFIG_preprod="$T/configs/all.config.ts"
@@ -149,5 +151,134 @@ has "sign-urls: one day" "$T/out" "x-goog-expires=86400"
 conf 1
 FAKE_BACKUP_MARK="$T/mark" FAKE_HEIGHT=600 backup
 check "each backup ran with its own UMBRADB_NETWORK" "$(tr '\n' ' ' < "$T/mark")" "preview preprod "
+
+# Nightly runs over three networks. After every gcloud call test/watch-links looks for links to files that are gone:
+# "linked" ones are on the page now, "seen" ones were on it at some point of this run.
+nights() { # nights <bucket> [more lines]: a new bucket and a new page, with the settings a server has
+  rm -rf "$T/page"; mkdir -p "$FAKE_GCS/$1"
+  conf 1 "BUCKET=$1
+NETWORKS=\"preview mainnet preprod\"
+CONFIG_mainnet=\"$T/configs/all.config.ts\"
+${2:-}"
+}
+night() { # night <height> [setting of the stand-ins]: one run over the three networks; sets rc
+  mkdir -p "$T/watch"; rm -f "$T/watch/"*; touch "$T/watch/broken" "$T/watch/seen"
+  set +e
+  ( export WATCH="$T/watch" WATCH_PAGE="$T/page" FAKE_STEP="$HERE/watch-links" FAKE_HEIGHT="$1"
+    if [ -n "${2:-}" ]; then export "${2?}"; fi
+    backup; rc=$?; "$FAKE_STEP"; exit "$rc" )
+  rc=$?
+  set -e
+  [ "$(wc -l < "$T/watch/steps")" -gt 10 ] || { echo "FAILED: the links were not watched"; cat "$T/out"; exit 1; }
+}
+broken() { { grep "^$1" "$T/watch/broken" || true; } | sort -u | tr '\n' ' '; }
+heights() { # heights <bucket> <network>: of the backups in the bucket; each must have its .sha256
+  local f
+  for f in "$FAKE_GCS/$1/$2/"*.zst; do
+    [ -f "$f.sha256" ] || echo "no-checksum:$f"
+    f="${f##*/"$2"-}"; echo "${f%%-*}"
+  done | sort -n | tr '\n' ' '
+}
+page() { # the heights on the page: preview mainnet preprod
+  node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1])).snapshots; console.log(s.preview.height, s.mainnet.height, s.preprod.height)' "$T/page/snapshots.json"
+}
+good_links() { # good_links <what>: no link broke, also not for a reader of an earlier page of the same run
+  check "$1: every link on the page works at every step" "$(broken linked)" ""
+  check "$1: so does every link that was on it during the run" "$(broken seen)" ""
+}
+
+nights kept "KEEP_REPLACED=1"
+night 1000; check "night 1: status" "$rc" 0
+night 1001; check "night 2: status" "$rc" 0; good_links "night 2"
+check "night 2: the page" "$(page)" "1001 1001 1001"
+night 1002; check "night 3: status" "$rc" 0; good_links "night 3"
+for net in preview mainnet preprod; do check "night 3: $net keeps the replaced backup, not the one before" "$(heights kept $net)" "1001 1002 "; done
+
+night 1003 FAKE_CP_FAIL=mainnet-1003; check "an upload fails: status" "$rc" 1; good_links "an upload fails"
+has "an upload fails: the run names the network" "$T/out" "failed: mainnet"
+check "an upload fails: the network keeps what it has" "$(heights kept mainnet)" "1001 1002 "
+check "an upload fails: the others go on" "$(heights kept preprod)" "1002 1003 "
+check "an upload fails: the page" "$(page)" "1003 1002 1003"
+
+touch "$T/once"
+night 1004 "FAKE_SIGN_FAIL_ONCE=$T/once"; check "one page rewrite fails: status" "$rc" 1; good_links "one page rewrite fails"
+has "one page rewrite fails: the run says so" "$T/out" "failed: page"
+check "one page rewrite fails: that network's older backups stay" "$(heights kept preview)" "1002 1003 1004 "
+check "one page rewrite fails: the next network's go" "$(heights kept preprod)" "1003 1004 "
+check "one page rewrite fails: the page" "$(page)" "1004 1004 1004"
+
+night 1005 FAKE_SIGN_FAIL=1; check "no page rewrite works: status" "$rc" 1; good_links "no page rewrite works"
+check "no page rewrite works: the page stays" "$(page)" "1004 1004 1004"
+check "no page rewrite works: nothing is deleted" "$(heights kept preprod)" "1003 1004 1005 "
+night 1006; check "the page works again: status" "$rc" 0; good_links "the page works again"
+check "the page works again: what it linked until now stays" "$(heights kept preprod)" "1004 1005 1006 "
+night 1007; check "the night after: status" "$rc" 0; good_links "the night after"
+check "the night after: back to two" "$(heights kept preprod)" "1006 1007 "
+night 1007; check "the same height again: status" "$rc" 0; good_links "the same height again"
+check "the same height again: the replaced backup stays" "$(heights kept preprod)" "1006 1007 "
+night 900; check "a lower height: status" "$rc" 0; good_links "a lower height"
+check "a lower height: the page has the backup uploaded last" "$(page)" "900 900 900"
+
+nights kept-default
+sed '/^KEEP_REPLACED=/d' "$T/backup.conf" > "$T/c" && mv "$T/c" "$T/backup.conf"
+night 1000; night 1001; night 1002
+check "KEEP_REPLACED is on by default" "$(heights kept-default preview)" "1001 1002 "
+
+nights single
+night 1000; night 1001; check "KEEP_REPLACED=0: status" "$rc" 0
+check "KEEP_REPLACED=0: every link on the page works at every step" "$(broken linked)" ""
+check "KEEP_REPLACED=0: one backup a network" "$(heights single preview)$(heights single mainnet)$(heights single preprod)" "1001 1001 1001 "
+night 1002 FAKE_CP_FAIL=preprod-1002; check "KEEP_REPLACED=0, an upload fails: status" "$rc" 1
+check "KEEP_REPLACED=0, an upload fails: links" "$(broken linked)" ""
+night 1003 FAKE_SIGN_FAIL=1; check "KEEP_REPLACED=0, no page rewrite: status" "$rc" 1
+check "KEEP_REPLACED=0, no page rewrite: links" "$(broken linked)" ""
+check "KEEP_REPLACED=0, no page rewrite: the older backup stays" "$(heights single preview)" "1002 1003 "
+night 1004; check "KEEP_REPLACED=0, the page works again: links" "$(broken linked)" ""
+check "KEEP_REPLACED=0, the page works again: one backup" "$(heights single preview)" "1004 "
+
+# With no page to break, an older backup goes right after its network's upload, whatever KEEP_REPLACED says.
+nights no-page "PAGE_DIR=
+KEEP_REPLACED=1"
+night 1000; night 1001; check "no page: status" "$rc" 0
+check "no page: one backup a network" "$(heights no-page preview)$(heights no-page mainnet)$(heights no-page preprod)" "1001 1001 1001 "
+check "no page: none is written" "$(ls "$T/page" 2>/dev/null)" ""
+
+# --no-upload touches neither the bucket nor the page.
+nights single
+"$REPO/publish-page.sh" --config "$T/backup.conf" > "$T/out" 2>&1
+before="$(cat "$T/page/snapshots.json")$(find "$FAKE_GCS/single" | sort)"
+FAKE_HEIGHT=1005 backup --no-upload preview; check "--no-upload: status" $? 0
+check "--no-upload: the bucket and the page stay" "$(cat "$T/page/snapshots.json")$(find "$FAKE_GCS/single" | sort)" "$before"
+rm -f "$T/work/"*
+
+# The timer's rewrite lists the bucket, a whole run goes by, and only then the timer goes on: too late.
+overlap() { # overlap <height>: sets rc to the status of the timer's rewrite
+  rm -f "$T/go" "$T/go.waiting"
+  FAKE_SIGN_WAIT="$T/go" "$REPO/publish-page.sh" --config "$T/backup.conf" > "$T/timer" 2>&1 & timer=$!
+  until [ -e "$T/go.waiting" ]; do sleep 0.05; done
+  FAKE_HEIGHT="$1" backup
+  touch "$T/go"; set +e; wait "$timer"; rc=$?; set -e
+}
+# The timer's files may be gone by then, which ends its rewrite with a failure; the page is the run's either way.
+overlap 1006; check "KEEP_REPLACED=0, overlap: the page stays the run's" "$(page)" "1006 1006 1006"
+nights kept "KEEP_REPLACED=1"
+overlap 1100; check "overlap: the page stays the run's" "$(page)" "1100 1100 1100"
+check "overlap: the late rewrite is no failure" "$rc" 0
+has "overlap: it says why it wrote nothing" "$T/timer" "a page made from a later listing is there already"
+
+# Rewrites that finish at the same moment: the one with the latest listing is what stays, and no page is half written.
+rm -rf "$T/page"; now="$(node -p 'Date.now()')"; pids=""
+for n in 5 2 9 1 7 3 8 4 6; do
+  printf 'preview\tpreview-%s-v0.10.0-abc12345.backup.zst\t%s\t1\t2026-12-08T00:00:00Z\t\thttps://bkt.storage.googleapis.com/x\t\n' "$n" "$n" \
+    | node "$REPO/render-page.js" "$T/page" "$((now - 1000 + n))" 3600 >> "$T/out" 2>&1 & pids="$pids $!"
+done
+for p in $pids; do wait "$p"; done
+check "nine rewrites at once: the latest listing stays" \
+  "$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1])).snapshots.preview.height' "$T/page/snapshots.json")" "9"
+has "nine rewrites at once: index.html is the same" "$T/page/index.html" "preview-9-v0.10.0"
+check "nine rewrites at once: nothing else is left" "$(cd "$T/page" && find . -mindepth 1 | sort | tr '\n' ' ')" "./index.html ./snapshots.json "
+mkdir "$T/page/.writing"; touch -t 202601010000 "$T/page/.writing"
+"$REPO/publish-page.sh" --config "$T/backup.conf" > "$T/out" 2>&1; check "a killed rewrite does not block the next: status" $? 0
+check "a killed rewrite does not block the next" "$(page)" "1100 1100 1100"
 
 echo "all $PASSED checks passed"

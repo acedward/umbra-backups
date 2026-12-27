@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Run by test/fake-gcloud after each of its calls (FAKE_STEP): is every file the page links in the bucket?
+# Writes to $WATCH/broken "linked <file>" for a link that is on the page now, and "seen <file>" for one that was
+# on it earlier in the run: someone who read the page then may be downloading that file.
+set -euo pipefail
+{ cat "$WATCH_PAGE/index.html" "$WATCH_PAGE/snapshots.json" 2>/dev/null || true; } \
+  | { grep -oE 'https://[a-z0-9-]+\.storage\.googleapis\.com/[^?"]+' || true; } \
+  | sed 's|^https://\([a-z0-9-]*\)\.storage\.googleapis\.com/|\1/|' | sort -u > "$WATCH/linked.$$"
+while read -r f; do [ -f "$FAKE_GCS/$f" ] || echo "linked $f" >> "$WATCH/broken"; done < "$WATCH/linked.$$"
+while read -r f; do [ -f "$FAKE_GCS/$f" ] || echo "seen $f" >> "$WATCH/broken"; done < "$WATCH/seen"
+sort -u -o "$WATCH/seen" "$WATCH/seen" "$WATCH/linked.$$"
+rm -f "$WATCH/linked.$$"
+echo step >> "$WATCH/steps"

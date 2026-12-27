@@ -10,12 +10,15 @@
 #   --duration D     how long the links work (default: LINK_DURATION of the settings file, or 24h)
 #
 # Links expire, so the page is written again before they do: run this more often than the duration, for
-# example every 6 hours for 24-hour links. backup-to-gcs.sh also runs it after its uploads when PAGE_DIR is set.
+# example every 6 hours for 24-hour links. backup-to-gcs.sh also runs it after each upload when PAGE_DIR is set.
 #
 # A link that lasts more than twelve hours needs a key file to sign with; see sign-urls.sh and the README.
 #
 # The page is replaced only when the whole listing and every signature worked: on any failure the page that is
-# there stays. A network with no backup in the bucket is shown as such.
+# there stays. A network with no backup in the bucket is shown as such. The newest backup is the one uploaded last.
+#
+# Two of these may run at the same time: a page made from an earlier listing never replaces one made from a later
+# listing, and the run that comes too late ends with status 0.
 #
 # Needs: bash, node, gcloud.
 set -euo pipefail
@@ -50,21 +53,22 @@ log() { echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') page: $*"; }
 TAB="$(printf '\t')"
 
 # Every object of the bucket: "<bytes>  <time>  <gs:// address>" lines. One listing, so that a failure is a
-# failure of the run and never reads as "this network has no backup".
+# failure of the run and never reads as "this network has no backup". The time (in milliseconds) is taken before it:
+# the listing has everything that was uploaded until then.
+LISTED="$(node -p 'Date.now()')"
 LISTING="$("$GCLOUD" storage ls -l -r "gs://$BUCKET/")"
-GENERATED="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
 ROWS=""
 for net in $NETWORKS; do
-  # "<height> <bytes> <time> <address>" of the network's backups, the highest first.
+  # "<upload time> <height> <bytes> <address>" of the network's backups, the last uploaded first.
   newest="$(printf '%s\n' "$LISTING" | awk -v dir="$ROOT$net/" -v net="$net" '
     NF == 3 && index($3, dir) == 1 {
       name = substr($3, length(dir) + 1)
       if (name ~ ("^" net "-[0-9]+-v[^/]*\\.backup\\.zst$")) {
         height = substr(name, length(net) + 2); sub(/-.*/, "", height)
-        print height, $1, $2, $3
+        print $2, height, $1, $3
       }
-    }' | sort -rn | head -n 1)"
+    }' | LC_ALL=C sort -k1,1r -k2,2nr | head -n 1)"
   if [ -z "$newest" ]; then
     log "$net: no backup in $ROOT$net/"
     ROWS="$ROWS$net
@@ -73,7 +77,7 @@ for net in $NETWORKS; do
   fi
   # shellcheck disable=SC2086
   set -- $newest
-  height="$1"; bytes="$2"; created="$3"; object="$4"
+  created="$1"; height="$2"; bytes="$3"; object="$4"
   name="${object##*/}"
   hash=""; hash_url=""
   if printf '%s\n' "$LISTING" | awk -v o="$object.sha256" 'NF == 3 && $3 == o { found = 1 } END { exit !found }'; then
@@ -88,6 +92,6 @@ for net in $NETWORKS; do
 done
 
 mkdir -p "$OUT"
-printf '%s' "$ROWS" | PAGE_TITLE="${PAGE_TITLE:-UmbraDB snapshots}" PAGE_NOTE="${PAGE_NOTE:-}" \
-  node "$HERE/render-page.js" "$OUT" "$GENERATED" "$SECONDS_VALID"
-log "wrote $OUT/index.html and $OUT/snapshots.json (links work for $SECONDS_VALID seconds from $GENERATED)"
+RESULT="$(printf '%s' "$ROWS" | PAGE_TITLE="${PAGE_TITLE:-UmbraDB snapshots}" PAGE_NOTE="${PAGE_NOTE:-}" \
+  node "$HERE/render-page.js" "$OUT" "$LISTED" "$SECONDS_VALID")"
+log "$RESULT"

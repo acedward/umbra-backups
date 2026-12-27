@@ -19,12 +19,15 @@
 # KEEP_REMOTE=N keeps the N newest backups of a network in the bucket: once a backup is uploaded and checked,
 # the older ones are deleted with their .sha256. The default, 0, deletes nothing.
 #
+# With PAGE_DIR set, publish-page.sh writes the download page after each network's upload, and only then are that
+# network's older backups deleted. If the page cannot be written they all stay, and the run counts as failed. The
+# backup that was just replaced stays until the network's next upload, for whoever read the page a moment ago or is
+# downloading it: one more file a network with KEEP_REMOTE=1. KEEP_REPLACED=0 deletes it at once.
+#
 # A backup must hold the chain's complete data: every module of the build that stores data, recorded from block 0
 # to the backup's height with no gap (check-complete.mjs). One that does not is removed and not uploaded, the
 # bucket keeps what it has, and the network counts as failed. REQUIRE_COMPLETE=0 turns the check off;
 # NOT_REQUIRED_MODULES names modules that may be absent.
-#
-# With PAGE_DIR set, a run that uploads ends by running publish-page.sh, which writes the download page.
 #
 # A network whose backup fails does not stop the others. Exit status: 0 all done, 1 at least one failed,
 # 2 wrong usage or settings.
@@ -73,6 +76,8 @@ MIN_FREE_GB="${MIN_FREE_GB:-0}"
 PREFIX="${PREFIX:-}"
 KEEP_REMOTE="${KEEP_REMOTE:-0}"
 case "$KEEP_REMOTE" in *[!0-9]*|"") die "KEEP_REMOTE is a number of backups to keep (0 keeps all), not: $KEEP_REMOTE" ;; esac
+KEEP_REPLACED="${KEEP_REPLACED:-1}"
+case "$KEEP_REPLACED" in 0|1) ;; *) die "KEEP_REPLACED is 1 or 0, not: $KEEP_REPLACED" ;; esac
 REQUIRE_COMPLETE="${REQUIRE_COMPLETE:-1}"
 case "$REQUIRE_COMPLETE" in 0|1) ;; *) die "REQUIRE_COMPLETE is 1 or 0, not: $REQUIRE_COMPLETE" ;; esac
 # confidential-holdings stores the viewing sessions of the server it runs on, not chain data.
@@ -143,29 +148,65 @@ fi
 mkdir -p "$WORK_DIR"
 LOCK="$WORK_DIR/.lock"
 mkdir "$LOCK" 2>/dev/null || die "another run holds $LOCK (remove it if no run is in progress)"
-trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
+IN_BUCKET="$WORK_DIR/.in-bucket"
+PAGE_AT_START="$WORK_DIR/.page-at-start"
+trap 'rm -f "$IN_BUCKET" "$PAGE_AT_START"; rmdir "$LOCK" 2>/dev/null || true' EXIT
 
-# prune_remote <network> <its folder gs://…/network> <name of this run's backup>: with KEEP_REMOTE=N, deletes
-# every backup of the network in the bucket but the N newest (by height; this run's always among them), and the
-# .sha256 of each deleted one. Called only once this run's backup is in the bucket and checked.
+remote_folder() { echo "gs://${BUCKET:-}/${PREFIX:+$PREFIX/}$1"; }
+
+# linked <network> <snapshots.json>: the backup that file links; nothing when there is no such file or no link.
+linked() {
+  node -e '
+    let s;
+    try { s = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).snapshots[process.argv[2]]; } catch {}
+    if (s && s.available) process.stdout.write(s.file);' "$2" "$1"
+}
+
+publish_page() { "$HERE/publish-page.sh" --config "$CONF" || { log "page: FAILED"; return 1; }; }
+
+# prune_remote <network> <this run's backup>: with KEEP_REMOTE=N, deletes the network's backups in the bucket, each
+# with its .sha256, except
+#   - this run's, and the N-1 highest of the others;
+#   - with a page, the one it links now;
+#   - with a page and KEEP_REPLACED=1, the last one uploaded before this run's, and the one the page linked when the
+#     run began with all uploaded after it (an older one only when the page could not be written the last time).
+# Called only once this run's backup is in the bucket and checked, and the page, if there is one, is written.
 prune_remote() {
-  local net="$1" folder="$2" current="$3" list="$WORK_DIR/.$1.remote" keep url name
+  local net="$1" current="$2" folder now="" before="" spare=0 list keep url name
   [ "$KEEP_REMOTE" -gt 0 ] || return 0
-  "$GCLOUD" storage ls "$folder/" > "$list"
-  keep="$current
-$(sed -n "s|.*/\\($net-\\([0-9][0-9]*\\)-v[^/]*\\.backup\\.zst\\)\$|\\2 \\1|p" "$list" | sort -rn \
-    | awk -v current="$current" -v more="$((KEEP_REMOTE - 1))" '$2 != current && ++n <= more { print $2 }')"
-  while read -r url; do
+  folder="$(remote_folder "$net")"
+  if [ -n "${PAGE_DIR:-}" ]; then
+    now="$(linked "$net" "$PAGE_DIR/snapshots.json")"
+    before="$(linked "$net" "$PAGE_AT_START")"
+    spare="$KEEP_REPLACED"
+  fi
+  list="$("$GCLOUD" storage ls -l "$folder/")"
+  # In: "<height> <upload time> <name>", the highest first. Out: the names to keep.
+  keep="$(printf '%s\n' "$list" \
+    | sed -n "s|^ *[0-9][0-9]*  *\([^ ]*\)  *$folder/\($net-\([0-9][0-9]*\)-v[^/]*\.backup\.zst\)\$|\3 \1 \2|p" \
+    | sort -rn | awk -v current="$current" -v now="$now" -v before="$before" -v n="$KEEP_REMOTE" -v spare="$spare" '
+      { name[NR] = $3; time[$3] = $2 }
+      END {
+        for (i = 1; i <= NR; i++) if (name[i] != current && (last == "" || time[name[i]] > time[last])) last = name[i]
+        for (i = 1; i <= NR; i++) {
+          b = name[i]
+          if (b == current || ++others < n || b == now) print b
+          else if (spare && (b == last || ((before in time) && time[b] >= time[before]))) print b
+        }
+      }')"
+  while read -r _ _ url; do
     name="${url##*/}"
     case "$name" in "$net"-[0-9]*-v*.backup.zst|"$net"-[0-9]*-v*.backup.zst.sha256) ;; *) continue ;; esac
     if printf '%s\n' "$keep" | grep -qxF "${name%.sha256}"; then continue; fi
     "$GCLOUD" storage rm "$url" </dev/null >/dev/null \
       || { echo "$net: this run's backup is in the bucket, but $url could not be removed" >&2; return 1; }
     log "$net: removed $url (KEEP_REMOTE=$KEEP_REMOTE)"
-  done < "$list"
-  rm -f "$list"
+  done <<LIST
+$list
+LIST
 }
 
+# Makes, checks and uploads one network's backup. Its name goes into $IN_BUCKET once it is in the bucket.
 backup_one() {
   net="$1"
   case "$net" in *[!a-z0-9-]*|"") echo "bad network name: $net" >&2; return 2 ;; esac
@@ -182,7 +223,7 @@ backup_one() {
   plain="$WORK_DIR/$net.backup"
   packed=""; sum=""
   cleanup() {
-    rm -f "$plain" "$WORK_DIR/.$net.remote"
+    rm -f "$plain"
     if [ "$KEEP_LOCAL" = 0 ] && [ "$UPLOAD" = 1 ]; then rm -f "$packed" "$sum"; fi
   }
   trap cleanup EXIT
@@ -200,15 +241,14 @@ backup_one() {
     log "$net: $complete"
   fi
   name="$net-$height-v$version${COMMIT:+-$COMMIT}.backup.zst"
-  folder="gs://${BUCKET:-}/${PREFIX:+$PREFIX/}$net"
-  object="$folder/$name"
+  object="$(remote_folder "$net")/$name"
   packed="$WORK_DIR/$name"; sum="$packed.sha256"
   log "$net: height $height, umbradb $version${COMMIT:+ ($COMMIT)}, plain $(size_of "$plain") bytes"
 
   # The run's first step listed the bucket with these credentials, so a failure here means "not there".
   if [ "$UPLOAD" = 1 ] && "$GCLOUD" storage ls "$object" >/dev/null 2>&1; then
     log "$net: $object exists already (same height and build); nothing uploaded"
-    prune_remote "$net" "$folder" "$name"
+    echo "$name" > "$IN_BUCKET"
     return 0
   fi
 
@@ -234,22 +274,44 @@ backup_one() {
     echo "$net: $object.sha256 does not hold this file's checksum ($hash)" >&2; return 1
   fi
   log "$net: uploaded $object ($bytes bytes, size and .sha256 checked)"
-  prune_remote "$net" "$folder" "$name"
+  echo "$name" > "$IN_BUCKET"
 }
 
 FAILED=""
+PAGE_FAILED=0
+PAGE_WRITTEN=0
+# What the page links before the first network: each rewrite below also renews the links of the other networks.
+rm -f "$PAGE_AT_START"
+if [ -f "${PAGE_DIR:-}/snapshots.json" ]; then cp "$PAGE_DIR/snapshots.json" "$PAGE_AT_START"; fi
 for net in $NETWORK_LIST; do
+  rm -f "$IN_BUCKET"
   set +e
   ( set -e; backup_one "$net" )
+  rc=$?
+  set -e
+  if [ "$rc" != 0 ]; then FAILED="$FAILED $net"; log "$net: FAILED (status $rc)"; continue; fi
+  [ -f "$IN_BUCKET" ] || continue # --no-upload
+  name="$(cat "$IN_BUCKET")"
+
+  # The page first, then the deletion: the page never links a file that is gone.
+  if [ -n "${PAGE_DIR:-}" ]; then
+    if publish_page; then PAGE_WRITTEN=1; else
+      PAGE_WRITTEN=0; PAGE_FAILED=1
+      log "$net: the page was not written with the new backup; no older one is deleted"
+      continue
+    fi
+  fi
+  set +e
+  ( set -e; prune_remote "$net" "$name" )
   rc=$?
   set -e
   if [ "$rc" != 0 ]; then FAILED="$FAILED $net"; log "$net: FAILED (status $rc)"; fi
 done
 
-# The download page lists what is in the bucket now, also after a run in which a network failed.
-if [ "$UPLOAD" = 1 ] && [ -n "${PAGE_DIR:-}" ]; then
-  "$HERE/publish-page.sh" --config "$CONF" || { FAILED="$FAILED page"; log "page: FAILED"; }
-fi
+# Every run that uploads renews the page's links, also one in which every network failed. When the last attempt
+# above failed, this is a second one.
+if [ "$UPLOAD" = 1 ] && [ -n "${PAGE_DIR:-}" ] && [ "$PAGE_WRITTEN" = 0 ]; then publish_page || PAGE_FAILED=1; fi
+if [ "$PAGE_FAILED" = 1 ]; then FAILED="$FAILED page"; fi
 
 if [ -n "$FAILED" ]; then log "failed:$FAILED"; exit 1; fi
 log "done: $(echo $NETWORK_LIST)"
